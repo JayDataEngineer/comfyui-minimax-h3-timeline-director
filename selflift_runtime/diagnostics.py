@@ -1,14 +1,13 @@
 """Optional memory snapshots without resetting shared allocator statistics."""
 
 import logging
-import os
 
 import psutil
 import torch
 
 
-def log_memory(label, device):
-    if os.environ.get("SELFLIFT_MEMORY_LOG", "0") != "1":
+def log_memory(label, device, *, enabled=False):
+    if not enabled:
         return
     device = torch.device(device)
     fields = []

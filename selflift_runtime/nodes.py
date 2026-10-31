@@ -40,12 +40,12 @@ _PREVIOUS_LOW_CARRY_KEY = "selflift_previous_low_resolution_carry"
 
 
 class _StageTimer:
-    def __init__(self, stage, device, resolution=None, pixel_scale=1):
+    def __init__(self, stage, device, resolution=None, pixel_scale=1, synchronize=False):
         self.stage = stage
         self.resolution = resolution
         self.pixel_scale = pixel_scale
         self.device = torch.device(device)
-        self.synchronize = os.environ.get("SELFLIFT_TIMING_SYNC", "0") == "1" and self.device.type == "cuda"
+        self.synchronize = bool(synchronize) and self.device.type == "cuda"
         self.started = self.previous = self._now()
         timing_mode = "CUDA-synchronized wall time" if self.synchronize else "wall time; no forced CUDA sync"
         suffix = ""
@@ -331,9 +331,9 @@ def _resize_keyframes(cond, h, w):
     return out
 
 
-def _debug_dump(vae, latents):
-    """Decode transition intermediates to PNGs when SELFLIFT_DEBUG=1."""
-    if os.environ.get("SELFLIFT_DEBUG", "0") != "1":
+def _debug_dump(vae, latents, enabled):
+    """Decode transition intermediates to PNGs when the node's debug_dump input is on."""
+    if not enabled:
         return
     out_dir = os.path.join(os.path.dirname(__file__), "debug")
     os.makedirs(out_dir, exist_ok=True)
@@ -351,7 +351,8 @@ def _debug_dump(vae, latents):
 
 def progressive_sample(model, positive, negative, vae, latent_image, sampler, sigmas, seed, cfg,
                        transition_step, lowres_scale, rho, w_min, w_max, latent_upsample, latent_lifter=None,
-                       highres_tiling=False, model_hires=None):
+                       highres_tiling=False, model_hires=None, *, timing_sync=False, debug_dump=False,
+                       memory_log=False):
     _validate_schedule(sigmas, transition_step)
     if sigmas.numel() < 2:
         return latent_image
@@ -551,13 +552,13 @@ def progressive_sample(model, positive, negative, vae, latent_image, sampler, si
     # update is discarded and rebuilt after the resolution transition, preserving NFE.
     resolution_scale = (getattr(model.get_model_object("latent_format"), "spacial_downscale_ratio", 1)
                         if video else getattr(model.get_model_object("latent_format"), "spacial_downscale_ratio", 1))
-    low_timer = _StageTimer("low_resolution", low_model.load_device, (h, w), resolution_scale)
+    low_timer = _StageTimer("low_resolution", low_model.load_device, (h, w), resolution_scale, synchronize=timing_sync)
     low_drift_state = low_model.model_options.get(_DRIFT_CONTROL_KEY)
     if callable(getattr(low_drift_state, "configure_selflift_stage", None)):
         low_drift_state.configure_selflift_stage(
             (b, c, t, h, w), m_low, auxiliary_masks[0], hard_lock=False
         )
-    log_memory("low_resolution start", low_model.load_device)
+    log_memory("low_resolution start", low_model.load_device, enabled=memory_log)
     comfy.samplers.sample(low_model, noise_low, positive_low, negative_low, cfg, low_model.load_device,
                           sampler, sigmas[:transition_step + 1], low_model.model_options,
                           latent_image=low_latent, denoise_mask=low_noise_mask,
@@ -566,8 +567,8 @@ def progressive_sample(model, positive, negative, vae, latent_image, sampler, si
     if low_evaluations != transition_step:
         raise RuntimeError(f"SelfLift: expected {transition_step} low-resolution callbacks, received {low_evaluations}; check sampler wrappers")
     low_timer.finish()
-    log_memory("low_resolution end", model.load_device)
-    transition_timer = _StageTimer("transition", model.load_device, (H, W), resolution_scale)
+    log_memory("low_resolution end", model.load_device, enabled=memory_log)
+    transition_timer = _StageTimer("transition", model.load_device, (H, W), resolution_scale, synchronize=timing_sync)
     low_streams, nested = _streams(transition.pop("state"))
     x0_streams, _ = _streams(transition.pop("x0"))
     sigma_k = sigmas[transition_step - 1]
@@ -578,7 +579,7 @@ def progressive_sample(model, positive, negative, vae, latent_image, sampler, si
     z0_low_vae = latent_format.process_out(x0_streams[0].float()).to(device)
     del low_latent, noise_low, low_streams, x0_streams, positive_low, negative_low
     transition_timer.mark("prepare_endpoint")
-    log_memory("transition endpoint_ready", model.load_device)
+    log_memory("transition endpoint_ready", model.load_device, enabled=memory_log)
 
     # Artifact-Aware Consistency Lift (Eqs. 4-9); skip branches the weights discard
     need_pix = rho > 0.0 and w_max > 0.0
@@ -591,7 +592,7 @@ def progressive_sample(model, positive, negative, vae, latent_image, sampler, si
         z0_low_vae, vae, (H, W), latent_upsample, latent_lifter,
         need_lat=need_lat, need_pix=need_pix, temporal_split=temporal_split)
     transition_timer.mark("paired_lifts")
-    log_memory("transition lifts_ready", model.load_device)
+    log_memory("transition lifts_ready", model.load_device, enabled=memory_log)
     z_lat = latent_format.process_in(z_lat_vae) if z_lat_vae is not None else None
     z_pix = latent_format.process_in(z_pix_vae) if z_pix_vae is not None else None
     # Timeline continuation has already been resolved jointly at low
@@ -607,13 +608,13 @@ def progressive_sample(model, positive, negative, vae, latent_image, sampler, si
         blended = z0_high * m_cast + clean_video_anchor * (1.0 - m_cast)
         z0_high = torch.where(m_cast == 0, clean_video_anchor, blended)
         del clean_video_anchor, blended
-    if os.environ.get("SELFLIFT_DEBUG", "0") == "1":
+    if debug_dump:
         _debug_dump(vae, {
             "z0_low": z0_low_vae,
             "z_lat": z_lat_vae,
             "z_pix": z_pix_vae,
             "z0_high": latent_format.process_out(z0_high),
-        })
+        }, enabled=True)
     low_resolution_carry = (
         z0_low_vae.detach().to(
             device=comfy.model_management.intermediate_device(),
@@ -647,7 +648,7 @@ def progressive_sample(model, positive, negative, vae, latent_image, sampler, si
         del seam_dc
     del z0_low_vae, z_lat_vae, z_pix_vae, z_lat, z_pix
     transition_timer.mark("correction_and_debug")
-    log_memory("transition correction_ready", model.load_device)
+    log_memory("transition correction_ready", model.load_device, enabled=memory_log)
 
     # Re-noise the corrected video/image endpoint at the sigma of the reused model
     # evaluation, then complete that Euler interval without another denoiser call.
@@ -703,7 +704,7 @@ def progressive_sample(model, positive, negative, vae, latent_image, sampler, si
     del next_streams
     transition_timer.mark("renoise")
     transition_timer.finish()
-    log_memory("transition end / high_resolution start", model.load_device)
+    log_memory("transition end / high_resolution start", model.load_device, enabled=memory_log)
 
     high_evaluations = 0
 
@@ -717,7 +718,7 @@ def progressive_sample(model, positive, negative, vae, latent_image, sampler, si
         high_timer.mark(f"step {step + 1}/{total_steps - transition_step}" + (" (includes setup)" if step == 0 else ""))
         return result
 
-    high_timer = _StageTimer("high_resolution", model.load_device, (H, W), resolution_scale)
+    high_timer = _StageTimer("high_resolution", model.load_device, (H, W), resolution_scale, synchronize=timing_sync)
     high_drift_state = high_model.model_options.get(_DRIFT_CONTROL_KEY)
     if callable(getattr(high_drift_state, "configure_selflift_stage", None)):
         high_drift_state.configure_selflift_stage(
@@ -762,7 +763,7 @@ def progressive_sample(model, positive, negative, vae, latent_image, sampler, si
     if low_resolution_carry is not None:
         result[_LOW_CARRY_KEY] = low_resolution_carry
     high_timer.finish()
-    log_memory("high_resolution end", model.load_device)
+    log_memory("high_resolution end", model.load_device, enabled=memory_log)
     return result
 
 
@@ -788,6 +789,9 @@ class SelfLiftH3Sampler:
         }, "optional": {
             "model_hires": ("MODEL", {"tooltip": "Optional: model used for the high-resolution stage instead of `model` (e.g. a different checkpoint or LoRA stack). Must share the same architecture and latent format. The low-resolution prefix always runs on `model`."}),
             "highres_tiling": ("BOOLEAN", {"default": False, "label_on": "高分辨率分块：开启", "label_off": "高分辨率分块：关闭", "tooltip": "Experimental: select 1–8 spatial tiles from available memory at high-resolution preparation. Audio input and references remain complete; only the first tile's audio prediction is retained. Quality and speed may change."}),
+            "timing_sync": ("BOOLEAN", {"default": False, "label_on": "时序同步计时：开启", "label_off": "时序同步计时：关闭", "tooltip": "Debug: synchronize CUDA before each stage-timer read so two-stage timing logs measure device time instead of wall time. Costs speed; diagnostics only."}),
+            "debug_dump": ("BOOLEAN", {"default": False, "label_on": "调试解码：开启", "label_off": "调试解码：关闭", "tooltip": "Debug: decode transition intermediates to PNGs under selflift_runtime/debug. Substantially increases time and memory."}),
+            "memory_log": ("BOOLEAN", {"default": False, "label_on": "内存日志：开启", "label_off": "内存日志：关闭", "tooltip": "Debug: log per-stage process/system/CUDA memory snapshots without resetting allocator statistics."}),
         }}
 
     RETURN_TYPES = ("LATENT",)
@@ -795,7 +799,8 @@ class SelfLiftH3Sampler:
     CATEGORY = "selflift"
 
     def sample(self, model, positive, negative, vae, latent_image, sampler, sigmas, seed, cfg,
-               transition_step, lowres_scale, rho, w_min, w_max, upscaler_model, model_hires=None, highres_tiling=False):
+               transition_step, lowres_scale, rho, w_min, w_max, upscaler_model, model_hires=None,
+               highres_tiling=False, timing_sync=False, debug_dump=False, memory_log=False):
         if rho == 0.0 and upscaler_model == "none":
             raise ValueError(
                 "SelfLift H3: rho=0 with upscaler_model=none disables both SelfLift-zero correction "
@@ -806,11 +811,12 @@ class SelfLiftH3Sampler:
             if rho > 0.0 and w_max > 0.0:
                 logging.warning("SelfLift H3: rho > 0 with an external upscaler is a hybrid experiment; select upscaler_model=none to test the paper's SelfLift-zero direct route")
             lifter = lambda z, hw, temporal_split=None: h3_upscaler.learned_latent_lift(
-                z, hw, upscaler_model, temporal_split=temporal_split
+                z, hw, upscaler_model, temporal_split=temporal_split, memory_log=memory_log
             )
         return (progressive_sample(model, positive, negative, vae, latent_image, sampler, sigmas, seed, cfg,
                                    transition_step, lowres_scale, rho, w_min, w_max, "nearest",
-                                   latent_lifter=lifter, highres_tiling=highres_tiling, model_hires=model_hires),)
+                                   latent_lifter=lifter, highres_tiling=highres_tiling, model_hires=model_hires,
+                                   timing_sync=timing_sync, debug_dump=debug_dump, memory_log=memory_log),)
 
 
 class SelfLiftImageSampler:
@@ -836,6 +842,9 @@ class SelfLiftImageSampler:
             "latent_upsample": (["nearest", "bilinear"], {"default": "nearest", "tooltip": "Interpolation for the direct latent lift (paper: nearest)."}),
         }, "optional": {
             "model_hires": ("MODEL", {"tooltip": "Optional: model used for the high-resolution stage instead of `model` (e.g. a different checkpoint or LoRA stack). Must share the same architecture and latent format. The low-resolution prefix always runs on `model`."}),
+            "timing_sync": ("BOOLEAN", {"default": False, "label_on": "时序同步计时：开启", "label_off": "时序同步计时：关闭", "tooltip": "Debug: synchronize CUDA before each stage-timer read so two-stage timing logs measure device time instead of wall time. Costs speed; diagnostics only."}),
+            "debug_dump": ("BOOLEAN", {"default": False, "label_on": "调试解码：开启", "label_off": "调试解码：关闭", "tooltip": "Debug: decode transition intermediates to PNGs under selflift_runtime/debug. Substantially increases time and memory."}),
+            "memory_log": ("BOOLEAN", {"default": False, "label_on": "内存日志：开启", "label_off": "内存日志：关闭", "tooltip": "Debug: log per-stage process/system/CUDA memory snapshots without resetting allocator statistics."}),
         }}
 
     RETURN_TYPES = ("LATENT",)
@@ -843,10 +852,12 @@ class SelfLiftImageSampler:
     CATEGORY = "selflift"
 
     def sample(self, model, positive, negative, vae, latent_image, sampler, sigmas, seed, cfg,
-               transition_step, lowres_scale, rho, w_min, w_max, latent_upsample, model_hires=None):
+               transition_step, lowres_scale, rho, w_min, w_max, latent_upsample, model_hires=None,
+               timing_sync=False, debug_dump=False, memory_log=False):
         return (progressive_sample(model, positive, negative, vae, latent_image, sampler, sigmas, seed, cfg,
                                    transition_step, lowres_scale, rho, w_min, w_max, latent_upsample,
-                                   model_hires=model_hires),)
+                                   model_hires=model_hires,
+                                   timing_sync=timing_sync, debug_dump=debug_dump, memory_log=memory_log),)
 
 
 class SelfLiftH3TST:
@@ -860,14 +871,17 @@ class SelfLiftH3TST:
                               "tooltip": "Homeostatic correction strength; 0.2 is the paper setting. 0 disables correction while keeping the diagnostic active."}),
             "log_diagnostics": ("BOOLEAN", {"default": True, "label_on": "诊断日志：开启", "label_off": "诊断日志：关闭",
                                             "tooltip": "Log per-forward Spectral Tension and correction statistics to the console. Note: TST is skipped with a warning when highres_tiling is enabled on the SelfLift sampler."}),
+        }, "optional": {
+            "exact_debug": ("BOOLEAN", {"default": False, "label_on": "精确调试：开启", "label_off": "精确调试：关闭",
+                                        "tooltip": "Debug: run the exact (quadratic) TST transport instead of the spectral approximation; per-forward exact-debug diagnostics in the console."}),
         }}
 
     RETURN_TYPES = ("MODEL",)
     FUNCTION = "patch"
     CATEGORY = "selflift"
 
-    def patch(self, model, tau, log_diagnostics):
-        return (h3_tst.patch_model(model, tau, log_diagnostics),)
+    def patch(self, model, tau, log_diagnostics, exact_debug=False):
+        return (h3_tst.patch_model(model, tau, log_diagnostics, exact_debug),)
 
 
 NODE_CLASS_MAPPINGS = {

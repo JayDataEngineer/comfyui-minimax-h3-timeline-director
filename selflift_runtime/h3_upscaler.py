@@ -361,7 +361,7 @@ def _inference_memory_required(model, z0_low, out_hw):
     return feature_elements * model.conv_in.weight.element_size() * 8
 
 
-def learned_latent_lift(z0_low, out_hw, model_name, device=None, temporal_split=None):
+def learned_latent_lift(z0_low, out_hw, model_name, device=None, temporal_split=None, memory_log=False):
     """2D/3D learned upsample of the low-res clean endpoint to the target latent size.
 
     z0_low: [B, 24, T, h, w] H3 video latent in VAE space. Returns [B, 24, T, H, W].
@@ -372,7 +372,7 @@ def learned_latent_lift(z0_low, out_hw, model_name, device=None, temporal_split=
     h, w = z0_low.shape[-2], z0_low.shape[-1]
     scale = (H / h + W / w) / 2.0
 
-    log_memory("upscaler before_load", device)
+    log_memory("upscaler before_load", device, enabled=memory_log)
     patcher = _load_model(model_name, device)
     model = patcher.model
     memory_required = _inference_memory_required(model, z0_low, (H, W))
@@ -392,7 +392,7 @@ def learned_latent_lift(z0_low, out_hw, model_name, device=None, temporal_split=
                  chunk, overlap if chunked else 0, len(windows) if chunked else int(not identity),
                  actual_window if not identity else 0, budget_window, memory_required / 2**20)
     comfy.model_management.load_models_gpu([patcher], memory_required=memory_required)
-    log_memory("upscaler after_load", device)
+    log_memory("upscaler after_load", device, enabled=memory_log)
     dtype = model.conv_in.weight.dtype
     mean = torch.tensor(LATENTS_MEAN, dtype=dtype, device=device).view(1, -1, 1, 1, 1)
     std = torch.tensor(LATENTS_STD, dtype=dtype, device=device).view(1, -1, 1, 1, 1)
@@ -448,5 +448,5 @@ def learned_latent_lift(z0_low, out_hw, model_name, device=None, temporal_split=
         else:
             out = model(x, scale=scale, target_size=(z0_low.shape[2], H, W))
         out = (out * std + mean).float().to(comfy.model_management.intermediate_device())
-    log_memory("upscaler end", device)
+    log_memory("upscaler end", device, enabled=memory_log)
     return out

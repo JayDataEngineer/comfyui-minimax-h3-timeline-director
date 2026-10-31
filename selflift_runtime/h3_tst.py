@@ -25,7 +25,6 @@ TST skips with a warning instead of mislocating the tile's video rows.
 
 import logging
 import math
-import os
 import time
 from functools import partial
 
@@ -209,9 +208,9 @@ def _forward_wrapper(state, executor, x, timestep, context, transformer_options,
     return executor(x, timestep, context, transformer_options, minimax_payload=minimax_payload, **kwargs)
 
 
-def patch_model(model, tau, log_diagnostics=True):
+def patch_model(model, tau, log_diagnostics=True, exact_debug=False):
     state = {"tau": float(tau), "log_diagnostics": bool(log_diagnostics),
-             "exact_debug": os.environ.get("SELFLIFT_TST_EXACT", "0") == "1",
+             "exact_debug": bool(exact_debug),
              "frames": None, "rows_per_frame": None,
              "step": 0, "total_steps": 1, "layers": 50, "calls_this_forward": 0,
              "guard_misses": 0, "warned_inactive": False,
